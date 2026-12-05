@@ -1085,7 +1085,7 @@ class TestListStoreOnly:
         _home, _seeder = seeded
         fetched: list[str] = []
 
-        def fake_fetches(self, infos, pre):
+        def fake_fetches(self, infos, pre, *_relogged):
             fetched.extend(str(i[0]) for i in infos)
             return {}
 
