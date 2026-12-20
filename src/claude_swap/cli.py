@@ -574,6 +574,59 @@ def _tokens_command(argv: list[str]) -> None:
         _print_tokens_report(hours, totals, listed)
 
 
+def _load_command(argv: list[str]) -> None:
+    """Handle `cswap load [--json]`: the fleet's quota load, normalised to 1.
+
+    Reads the accounts as `cswap list --json` does, adds one line to the
+    reading history and computes the load from both (see load.py). Below 1
+    the measured burn leaves quota unused before the resets, above 1 it runs
+    into the switch lines first.
+    """
+    import time
+
+    from claude_swap import load
+    from claude_swap.settings import load_settings
+
+    parser = argparse.ArgumentParser(
+        prog=f"{_prog_name()} load",
+        description="Quota load of the enabled accounts: the burn until each reset over the headroom to the switch lines.",
+    )
+    parser.add_argument("--json", action="store_true", help="machine-readable output")
+    args = parser.parse_args(argv)
+
+    try:
+        switcher = ClaudeAccountSwitcher()
+        payload = switcher.list_accounts(json_output=True) or {}
+    except ClaudeSwitchError as e:
+        if args.json:
+            print(json.dumps(error_envelope(e), indent=2))
+        else:
+            error(f"Error: {e}")
+        sys.exit(1)
+    settings = load_settings(switcher.backup_dir)
+    accounts = load.accounts_of(payload, settings.threshold, settings.weekly_threshold)
+    now = time.time()
+    path = switcher.backup_dir / "cache" / load.HISTORY_NAME
+    history = load.append_history(path, load.read_history(path), load.history_row(accounts, now), now)
+    doc = load.report(accounts, history, now)
+    if args.json:
+        print(json.dumps(doc, indent=2))
+        return
+    if doc["load"] is None:
+        print(f"Load ? ({doc['reason']})")
+    else:
+        windows = doc["windows"]
+        parts = [f"{name} {w['ratio']:.2f}, burn {w['burnPerHour']:g} points/h" for name, w in windows.items()]
+        print(f"Load {doc['load']:.2f} ({doc['window']} binds; " + "; ".join(parts) + ")")
+    if doc["resets"]:
+        shown = ", ".join(
+            f"Account-{r['number']} "
+            + datetime.fromisoformat(r["resetsAt"].replace("Z", "+00:00")).astimezone().strftime("%a %H:%M")
+            for r in doc["resets"]
+        )
+        print(dimmed(f"Next weekly resets: {shown}"))
+
+
 def _stored_logins(switcher: ClaudeAccountSwitcher) -> dict[tuple[str, str], str]:
     """``(accountUuid, organizationUuid)`` -> slot for every stored account.
 
@@ -2041,6 +2094,9 @@ def main() -> None:
         return
     if argv and argv[0] == "tokens":
         _tokens_command(argv[1:])
+        return
+    if argv and argv[0] == "load":
+        _load_command(argv[1:])
         return
     if argv and argv[0] == "desktop":
         _desktop_command(argv[1:])
