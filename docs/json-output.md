@@ -65,6 +65,12 @@ The two projections stay `--json`-only, since a linear projection is too rough t
 
 `cswap auto --json` emits an event stream instead: one JSON object per line (`{"schemaVersion":1,"event":"switch","ts":…, …}`) with kinds like `poll`, `switch`, `no-switch`, `account-quarantined`, `all-exhausted`, `error`. The contract is additive: new kinds and fields may appear, so scripts should ignore unknown ones.
 
+## `cswap load --json`
+
+`{"schemaVersion": 1, "load": 0.72, "window": "7d", "windows": {"5h": {…}, "7d": {…}}, "ageSeconds": …, "resets": [{"number": 4, "resetsAt": "2026-12-22T06:00:00Z"}, …]}`. `load` is the larger of the two windows' `ratio`; `window` names the one that binds. Each entry of `windows` has `ratio`, `burnPerHour` (percentage points per hour over the enabled accounts, the last 6 hours) and `headroom` (points left to the switch lines). `ageSeconds` is the age of the oldest reading it used; `resets` lists the next two weekly resets of the enabled accounts, soonest first. When the load cannot be computed (an account without a reading, a reading older than an hour, a burn measured for less than 30 minutes) `load`, `window` and `windows` are null or absent and `reason` says why. How the ratio is computed: the docstring of `load.py`.
+
+Every `cswap load` adds one line to `cache/load-history.jsonl`, the readings the burn is measured from; lines older than 8 hours are dropped.
+
 ## `cswap tokens --json`
 
 `{"schemaVersion": 1, "hours": …, "totals": {…}, "prompts": […]}`. `totals` maps an account number (`"?"` when unknown) to `sent`, `received`, `calls`, `prompts`, `cacheRead`, `uncertainCalls` and `uncertainSent`. Each entry of `prompts`, oldest first, has `ts` (when it was sent, as a UTC ISO time like `2026-12-01T09:30:00Z`), `account`, `accounts`, `project` (folder name only), `calls`, `sent`, `received`, `cacheRead`, `peakContext` and `models` (model id → calls). No prompt or reply text is included.

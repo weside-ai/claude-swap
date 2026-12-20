@@ -228,7 +228,7 @@ cswap status                    # Show current account
 cswap login --email me@x.com    # Sign in to another account, pre-filling its address
 cswap add --slot 3              # Add account to a specific slot (prompts before overwrite)
 cswap add --alias dev           # Add account and give it a short alias
-cswap remove 2                  # Remove an account
+cswap remove 2                  # Remove an account (--yes skips the confirmation prompt)
 cswap disable 2                 # Hold an account out of auto-rotation (keeps its login)
 cswap enable 2                  # Return a disabled account to rotation
 cswap threshold 2 85            # Switch away from account 2 at 85%, not the global default
@@ -243,6 +243,7 @@ cswap alias                     # List all aliases
 cswap move 2 1                  # Assign an account to a slot (relocates to an empty slot, swaps if taken)
 cswap swap 2 3                  # Exchange two accounts' slot numbers
 cswap tokens [--hours N]        # Tokens sent/received per account and prompt, from this computer's Claude Code logs
+cswap load [--json]             # Quota load of the enabled accounts, normalised to 1 (above 1: the burn hits the switch lines before the resets)
 cswap unclaimed                 # List stashed credential entries (slot + why they were stashed)
 cswap unclaimed --purge ID      # Drop one (deletes its bytes; recover with `cswap login`)
 cswap tui                       # Interactive dashboard (also: bare `cswap`)
