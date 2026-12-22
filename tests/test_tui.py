@@ -25,6 +25,8 @@ from claude_swap.json_output import USAGE_API_KEY, USAGE_TOKEN_EXPIRED
 from claude_swap.models import AccountPolicy, AccountSnapshot, AccountsSnapshot
 from claude_swap.switcher import ClaudeAccountSwitcher
 from claude_swap.tui import data as tui_data
+from claude_swap.tui.modals import AccountThresholdModal
+from textual.widgets import ListView
 from claude_swap.usage_store import UsageEntry
 
 
@@ -1634,6 +1636,32 @@ class TestAccountThreshold:
         async with app.run_test(size=(100, 40)) as pilot:
             await self._edit(app, pilot, key, key, "enter")
             assert self._saved(store)["threshold"] == bound
+
+
+    @pytest.mark.parametrize("theme", ["cswap-dark", "cswap-light"])
+    async def test_cursor_row_shows_with_and_without_focus(
+        self, temp_home, theme
+    ):
+        accounts = tuple(make_account(n, active=n == 2) for n in (1, 2, 3))
+        app = make_app(FakeSwitcher(list(accounts), temp_home))
+        async with app.run_test(size=(100, 40)) as pilot:
+            await settle(pilot)
+            app.theme = theme
+            app.push_screen(AccountThresholdModal(accounts, 90.0))
+            await settle(pilot)
+            listview = app.screen.query_one("#threshold-accounts", ListView)
+
+            def left_edge(row):
+                region = listview.children[row].region
+                style = app.screen.get_style_at(region.x, region.y)
+                return style.color, style.bgcolor
+
+            assert listview.has_focus
+            focused = left_edge(1)
+            assert focused != left_edge(0)
+            app.screen.set_focus(None)
+            await settle(pilot)
+            assert left_edge(1) == focused
 
 
 @pytest.mark.asyncio
