@@ -30,17 +30,17 @@ Screen {
     color: $secondary;
 }
 
-#menu, #accounts {
+#menu, #accounts, #threshold-accounts {
     background: $background;
     padding: 1 2 0 1;
     scrollbar-size-vertical: 1;
 }
 
-#menu:focus, #accounts:focus {
+#menu:focus, #accounts:focus, #threshold-accounts:focus {
     background-tint: $foreground 0%;
 }
 
-#menu ListItem, #accounts ListItem {
+#menu ListItem, #accounts ListItem, #threshold-accounts ListItem {
     background: transparent;
     padding: 0 1;
     border-left: thick $background;
@@ -53,7 +53,9 @@ Screen {
 #menu ListItem.-highlight,
 #menu:focus ListItem.-highlight,
 #accounts ListItem.-highlight,
-#accounts:focus ListItem.-highlight {
+#accounts:focus ListItem.-highlight,
+#threshold-accounts ListItem.-highlight,
+#threshold-accounts:focus ListItem.-highlight {
     color: $foreground;
     background: $surface;
     text-style: none;
@@ -145,6 +147,19 @@ ConfirmModal, AddTokenModal, AccountThresholdModal, OutputModal {
 #threshold-accounts {
     height: auto;
     max-height: 12;
+    background: transparent;
+    padding: 0;
+}
+
+/* The list sits on the modal box ($surface), one level above #menu. */
+#threshold-accounts ListItem {
+    border-left: thick $surface;
+}
+
+#threshold-accounts ListItem.-highlight,
+#threshold-accounts:focus ListItem.-highlight {
+    background: $panel;
+    border-left: thick $primary;
 }
 
 .modal-title {
