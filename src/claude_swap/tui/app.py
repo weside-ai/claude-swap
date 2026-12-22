@@ -12,6 +12,7 @@ import logging
 import time
 from dataclasses import replace
 from functools import partial
+from typing import TYPE_CHECKING
 
 from textual.app import App, SuspendNotSupported
 from textual.binding import Binding
@@ -28,6 +29,9 @@ from claude_swap.tui.dashboard import DashboardScreen, WatchScreen
 from claude_swap.tui.data import ActionResult, SnapshotSource, format_duration, run_action
 from claude_swap.tui.modals import AddTokenModal, ConfirmModal, OutputModal, TokenForm
 from claude_swap.tui.theme import CSWAP_DARK, CSWAP_LIGHT
+
+if TYPE_CHECKING:
+    from claude_swap.autoswitch import AutoSwitchEngine
 
 _logger = logging.getLogger("claude-swap")
 
@@ -361,6 +365,20 @@ class CswapApp(App):
             f"{verb} account {number}",
             partial(self.switcher.set_account_disabled, number, target),
         )
+
+    def do_set_threshold(
+        self, number: str, threshold: float | None, engine: AutoSwitchEngine | None
+    ) -> None:
+        """Save one account's own threshold (None: back to the global one)
+        through the store method ``cswap threshold`` uses, then wake ``engine``
+        so it decides on the new line now rather than at its next poll."""
+
+        def save() -> None:
+            self.switcher.set_account_threshold(number, threshold)
+            if engine is not None:
+                engine.wake()
+
+        self._start_action(f"Set threshold for account {number}", save)
 
     def confirm_remove(self, number: str, email: str) -> None:
         desktop_note = self.switcher.desktop_removal_note(number)

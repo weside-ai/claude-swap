@@ -22,7 +22,7 @@ import pytest
 
 from claude_swap.autoswitch import NoSwitchEvent, SwitchEvent
 from claude_swap.json_output import USAGE_API_KEY, USAGE_TOKEN_EXPIRED
-from claude_swap.models import AccountSnapshot, AccountsSnapshot
+from claude_swap.models import AccountPolicy, AccountSnapshot, AccountsSnapshot
 from claude_swap.switcher import ClaudeAccountSwitcher
 from claude_swap.tui import data as tui_data
 from claude_swap.usage_store import UsageEntry
@@ -1568,6 +1568,72 @@ def fake_engine(monkeypatch):
         "claude_swap.tui.autoview.AutoSwitchEngine", _FakeEngine
     )
     return _FakeEngine
+
+
+@pytest.mark.asyncio
+class TestAccountThreshold:
+    """`a` in the auto view, saving into a real store under a temp home."""
+
+    def _app(self, temp_home: Path, own: float | None = None):
+        from claude_swap.switcher import ClaudeAccountSwitcher
+
+        store = ClaudeAccountSwitcher()
+        store._setup_directories()
+        record = {"email": "user1@example.com", "uuid": "u1"}
+        if own is not None:
+            record["threshold"] = own
+        store._write_json(
+            store.sequence_file,
+            {"sequence": [1], "accounts": {"1": record}, "lastUpdated": ""},
+        )
+        account = make_account(1, active=True)
+        if own is not None:
+            account = dataclasses.replace(account, policy=AccountPolicy(threshold=own))
+        fake = FakeSwitcher([account], temp_home)
+        fake.set_account_threshold = store.set_account_threshold
+        return make_app(fake), store
+
+    async def _edit(self, app, pilot, *keys):
+        await settle(pilot)
+        await pilot.press("g")
+        await settle(pilot)
+        await pilot.press("a", *keys)
+        await settle(pilot)
+
+    def _saved(self, store) -> dict:
+        return store._get_sequence_data()["accounts"]["1"]
+
+    async def test_enter_saves_and_wakes_the_engine(self, temp_home, fake_engine):
+        app, store = self._app(temp_home)
+        async with app.run_test(size=(100, 40)) as pilot:
+            await self._edit(app, pilot, "left", "left", "enter")
+            assert self._saved(store)["threshold"] == 88.0
+            assert fake_engine.instances[0].wakes == 1
+            assert fake_engine.instances[0].applied_thresholds == []
+
+    async def test_escape_discards(self, temp_home, fake_engine):
+        app, store = self._app(temp_home, own=75.0)
+        async with app.run_test(size=(100, 40)) as pilot:
+            await self._edit(app, pilot, "right", "escape")
+            assert self._saved(store)["threshold"] == 75.0
+            assert fake_engine.instances[0].wakes == 0
+
+    async def test_u_returns_to_the_global_default(self, temp_home, fake_engine):
+        app, store = self._app(temp_home, own=75.0)
+        async with app.run_test(size=(100, 40)) as pilot:
+            await self._edit(app, pilot, "u", "enter")
+            assert "threshold" not in self._saved(store)
+
+    @pytest.mark.parametrize(
+        ("own", "key", "bound"), [(99.5, "right", 99.9), (40.5, "left", 40.0)]
+    )
+    async def test_arrows_stop_at_the_range(
+        self, temp_home, fake_engine, own, key, bound
+    ):
+        app, store = self._app(temp_home, own=own)
+        async with app.run_test(size=(100, 40)) as pilot:
+            await self._edit(app, pilot, key, key, "enter")
+            assert self._saved(store)["threshold"] == bound
 
 
 @pytest.mark.asyncio

@@ -53,7 +53,7 @@ from claude_swap.settings import (
     set_setting,
 )
 from claude_swap.tui import data
-from claude_swap.tui.modals import ConfirmModal
+from claude_swap.tui.modals import AccountThresholdModal, ConfirmModal
 from claude_swap.tui.theme import Palette
 from claude_swap.tui.widgets import AccountsPanel, fit_login, login_segment
 
@@ -87,6 +87,7 @@ class AutoScreen(Screen):
     BINDINGS = [
         Binding("l", "toggle_live", "Go live / dry-run"),
         Binding("t", "adjust_threshold", "Threshold"),
+        Binding("a", "account_threshold", "Account threshold"),
         Binding("left", "threshold_step(-1)", "-1%"),
         Binding("right", "threshold_step(1)", "+1%"),
         Binding("enter", "adjust_done", "Done"),
@@ -209,6 +210,25 @@ class AutoScreen(Screen):
         spec = SETTING_SPECS["autoswitch.threshold"]
         value = min(spec.hi, max(spec.lo, self._settings.threshold + delta))
         self._set_threshold(value)
+
+    # -- per-account threshold (saved, unlike the session one) ----------------
+
+    def action_account_threshold(self) -> None:
+        if self._adjusting:
+            self._end_adjust()
+        snap = self.app.snapshot
+        if snap is None or not snap.accounts:
+            self.app.notify("No accounts loaded yet", severity="warning")
+            return
+        self.app.push_screen(
+            AccountThresholdModal(snap.accounts, self._configured_threshold),
+            self._on_account_threshold,
+        )
+
+    def _on_account_threshold(self, choice: tuple[str, float | None] | None) -> None:
+        if choice is not None:
+            number, value = choice
+            self.app.do_set_threshold(number, value, self._engine)
 
     def _end_adjust(self) -> None:
         self._adjusting = False
