@@ -119,7 +119,10 @@ def test_the_next_weekly_resets_soonest_first():
 def test_history_keeps_fresh_readings_and_drops_old_lines(tmp_path):
     fleet = accounts(row(1, 20, five=3), row(2, 5, age=9000))
     line = load.history_row(fleet, NOW)
-    assert line == {"at": NOW, "5h": {"1": 3}, "7d": {"1": 20}}
+    assert line == {
+        "at": NOW, "5h": {"1": 3}, "7d": {"1": 20},
+        "resets": {"5h": {"1": NOW + 3 * H}, "7d": {"1": NOW + 100 * H}},
+    }
     path = tmp_path / "cache" / load.HISTORY_NAME
     path.parent.mkdir()
     path.write_text(json.dumps({"at": NOW - 9 * H, "7d": {}}) + "\n")
@@ -144,3 +147,38 @@ def test_load_command_json(tmp_path, monkeypatch, capsys):
     doc = json.loads(capsys.readouterr().out)
     assert doc["schemaVersion"] == 1 and doc["load"] is None and doc["reason"].startswith("burn measured")
     assert (tmp_path / "cache" / load.HISTORY_NAME).is_file()
+
+
+# Minutes before NOW and the 7d use of one account, as `cswap load` recorded
+# them: two readings of 18 between readings of 65, twice.
+DIPS = [(125, 65), (94, 65), (92, 18), (91, 18), (89, 65), (28, 65), (27, 65), (26, 18), (25, 65), (0, 65)]
+
+
+def readings(points, resets=None):
+    rows = []
+    for i, (minutes, pct) in enumerate(points):
+        r = {"at": NOW - minutes * 60, "7d": {"6": pct}}
+        if resets is not None:
+            r["resets"] = {"7d": {"6": resets[i]}}
+        rows.append(r)
+    return rows
+
+
+def test_a_dip_that_jumps_back_is_no_burn():
+    assert load.burn_rate(readings(DIPS), "7d", NOW) == 0
+
+
+def test_use_beside_a_dip_still_counts():
+    rose = [(m, pct + 1 if m <= 25 else pct) for m, pct in DIPS]
+    assert load.burn_rate(readings(rose), "7d", NOW) == pytest.approx(1 / (125 / 60))
+
+
+def test_use_after_a_reset_counts_even_past_the_old_level():
+    slow = [(120, 10), (100, 0), (60, 6), (0, 12)]
+    assert load.burn_rate(readings(slow), "7d", NOW) == pytest.approx(6.0)
+    # Back at the old level within minutes, but in a window that resets later.
+    fast = [(60, 10), (10, 0), (5, 10), (0, 12)]
+    later = [NOW, NOW + 5 * H, NOW + 5 * H, NOW + 5 * H]
+    assert load.burn_rate(readings(fast, later), "7d", NOW) == pytest.approx(12.0)
+    same = [NOW + H, NOW + 9 * H, NOW + H + 0.4, NOW + H]
+    assert load.burn_rate(readings(fast, same), "7d", NOW) == pytest.approx(2.0)
