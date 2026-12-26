@@ -17,7 +17,11 @@ Per window (5h and 7d) and per enabled account:
 The BURN is the rise of every enabled account's use per hour over the last
 ``BURN_WINDOW_S`` of the history this module keeps (``HISTORY_NAME`` in the
 cache folder, one line per ``cswap load``, ``KEEP_S`` kept). A drop between two
-readings of one account is its reset, and counts as no burn.
+readings of one account is its reset, and counts as no burn; what it rises by
+afterwards does. A drop that is back at the old level within ``DIP_S``, in a
+window that did not reset in between, was no reset but a stray reading
+(two sources that disagree about one account): the readings inside it are left
+out, so the jump back is no burn either.
 
 The RATIO of a window is the largest share of the headroom the burn uses up
 before a reset refills it: checked just before each reset inside the window
@@ -47,6 +51,10 @@ BURN_WINDOW_S = 6 * 3600.0
 # A burn measured over less than this is no rate yet.
 MIN_SPAN_S = 1800.0
 KEEP_S = 8 * 3600.0
+# A drop back at its old level within this is a stray reading, not a reset.
+DIP_S = 900.0
+# Two reset times this close are the same one: the API's jitter by a second.
+SAME_RESET_S = 60.0
 # A reading older than this is no basis for the load.
 STALE_S = 3600.0
 # The ratio shown when the burn meets no headroom at all.
@@ -108,9 +116,42 @@ def accounts_of(
     return out
 
 
+def _rise(readings: list[tuple[float, float, float | None]]) -> float:
+    """Points one account rose by over its ``(at, pct, resets)`` readings,
+    oldest first, stray dips left out (module docstring)."""
+    rise, i = 0.0, 0
+    while i + 1 < len(readings):
+        after = _dip_end(readings, i) or i + 1
+        rise += max(0.0, readings[after][1] - readings[i][1])
+        i = after
+    return rise
+
+
+def _dip_end(readings: list[tuple[float, float, float | None]], i: int) -> int | None:
+    """The reading that ends a dip starting after ``i``: the first one back at
+    its level within DIP_S. None without a drop, without a return, or when the
+    window reset in between. A reading without a reset time cannot show that,
+    so the return alone decides."""
+    _at, level, resets = readings[i]
+    if readings[i + 1][1] >= level:
+        return None
+    for j in range(i + 2, len(readings)):
+        at, pct, now_resets = readings[j]
+        if at - readings[i + 1][0] > DIP_S:
+            return None
+        if pct >= level:
+            moved = (
+                resets is not None
+                and now_resets is not None
+                and abs(now_resets - resets) > SAME_RESET_S
+            )
+            return None if moved else j
+    return None
+
+
 def burn_rate(history: list[dict], window: str, now: float) -> float | None:
     """Points per hour the enabled accounts rose by in the last BURN_WINDOW_S,
-    a drop (a reset) counted as none; None while the readings span less than
+    a drop (a reset or a stray dip) counted as none; None while the readings span less than
     MIN_SPAN_S."""
     rows = sorted((
         (at, row)
@@ -119,16 +160,13 @@ def burn_rate(history: list[dict], window: str, now: float) -> float | None:
     ), key=lambda pair: pair[0])
     if len(rows) < 2 or rows[-1][0] - rows[0][0] < MIN_SPAN_S:
         return None
-    last: dict[str, float] = {}
-    rise = 0.0
-    for _at, row in rows:
-        for number, pct in ((row.get(window) or {})).items():
-            pct = _num(pct)
-            if pct is None:
-                continue
-            if number in last and pct > last[number]:
-                rise += pct - last[number]
-            last[number] = pct
+    series: dict[str, list[tuple[float, float, float | None]]] = {}
+    for at, row in rows:
+        resets = (row.get("resets") or {}).get(window) or {}
+        for number, pct in (row.get(window) or {}).items():
+            if (pct := _num(pct)) is not None:
+                series.setdefault(number, []).append((at, pct, _num(resets.get(number))))
+    rise = sum(_rise(readings) for readings in series.values())
     return rise / ((rows[-1][0] - rows[0][0]) / 3600)
 
 
@@ -193,14 +231,17 @@ def _iso(epoch_s: float) -> str:
 
 
 def history_row(accounts: list[dict], now: float) -> dict:
-    """This run's line: each enabled account's fresh 5h and 7d use."""
-    row: dict = {"at": now, "5h": {}, "7d": {}}
+    """This run's line: each enabled account's fresh 5h and 7d use, and under
+    ``resets`` when each window resets (epoch s), where the reading says so."""
+    row: dict = {"at": now, "5h": {}, "7d": {}, "resets": {"5h": {}, "7d": {}}}
     for a in accounts:
         if a["age"] is None or a["age"] > STALE_S:
             continue
         for name in WINDOWS:
             if a[name] is not None:
                 row[name][str(a["number"])] = a[name]["pct"]
+                if a[name]["resets"] is not None:
+                    row["resets"][name][str(a["number"])] = a[name]["resets"]
     return row
 
 

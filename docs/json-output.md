@@ -69,7 +69,7 @@ The two projections stay `--json`-only, since a linear projection is too rough t
 
 `{"schemaVersion": 1, "load": 0.72, "window": "7d", "windows": {"5h": {…}, "7d": {…}}, "ageSeconds": …, "resets": [{"number": 4, "resetsAt": "2026-12-22T06:00:00Z"}, …]}`. `load` is the larger of the two windows' `ratio`; `window` names the one that binds. Each entry of `windows` has `ratio`, `burnPerHour` (percentage points per hour over the enabled accounts, the last 6 hours) and `headroom` (points left to the switch lines). `ageSeconds` is the age of the oldest reading it used; `resets` lists the next two weekly resets of the enabled accounts, soonest first. When the load cannot be computed (an account without a reading, a reading older than an hour, a burn measured for less than 30 minutes) `load`, `window` and `windows` are null or absent and `reason` says why. How the ratio is computed: the docstring of `load.py`.
 
-Every `cswap load` adds one line to `cache/load-history.jsonl`, the readings the burn is measured from; lines older than 8 hours are dropped.
+Every `cswap load` adds one line to `cache/load-history.jsonl`, the readings the burn is measured from; lines older than 8 hours are dropped. A drop that is back at its old level within 15 minutes without a reset in between is a stray reading and counts as no burn.
 
 ## `cswap tokens --json`
 
