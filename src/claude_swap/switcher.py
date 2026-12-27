@@ -585,10 +585,10 @@ class ClaudeAccountSwitcher:
     def __init__(
         self, debug: bool = False, interactive: bool = False, *, read_only: bool = False
     ):
-        """``read_only=True`` builds a switcher for ``list --store-only``: it
-        runs no one-time migration and logs to no file, so constructing it
-        writes nothing. A pending migration waits for the next ordinary
-        command."""
+        """``read_only=True`` builds a switcher for ``list --store-only`` and
+        ``load --store-only``: it runs no one-time migration and logs to no
+        file, so constructing it writes nothing. A pending migration waits for
+        the next ordinary command."""
         self.home = Path.home()
         self.platform = Platform.detect()
         self.backup_dir = get_backup_root()

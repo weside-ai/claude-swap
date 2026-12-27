@@ -71,6 +71,8 @@ The two projections stay `--json`-only, since a linear projection is too rough t
 
 Every `cswap load` adds one line to `cache/load-history.jsonl`, the readings the burn is measured from; lines older than 8 hours are dropped. A drop that is back at its old level within 15 minutes without a reset in between is a stray reading and counts as no burn.
 
+`cswap load --store-only` reads the accounts as `cswap list --store-only` does: no network request and no token refresh, so a caller with a timeout can stop it at any point. `cache/load-history.jsonl` is the only file it writes. The output has the same fields; `ageSeconds` shows how old the stored readings are. It relies on something else to keep them fresh (`cswap auto`, the dashboard, an ordinary `cswap list`): once one is older than an hour, `load` is null and `reason` says so.
+
 ## `cswap tokens --json`
 
 `{"schemaVersion": 1, "hours": …, "totals": {…}, "prompts": […]}`. `totals` maps an account number (`"?"` when unknown) to `sent`, `received`, `calls`, `prompts`, `cacheRead`, `uncertainCalls` and `uncertainSent`. Each entry of `prompts`, oldest first, has `ts` (when it was sent, as a UTC ISO time like `2026-12-01T09:30:00Z`), `account`, `accounts`, `project` (folder name only), `calls`, `sent`, `received`, `cacheRead`, `peakContext` and `models` (model id → calls). No prompt or reply text is included.
