@@ -1162,6 +1162,47 @@ class TestListStoreOnly:
         for needle in ("accessToken", "refreshToken", "fake-"):
             assert needle not in text
 
+    def test_load_reaches_no_network_or_refresh(self, seeded, monkeypatch, capsys):
+        """`cswap load --store-only` can be killed at any point: nothing it
+        reaches fetches, refreshes or writes a credential."""
+        from claude_swap import cli
+
+        reached = self._forbid(monkeypatch)
+        cli._load_command(["--json", "--store-only"])
+        assert reached == []
+        doc = json.loads(capsys.readouterr().out)
+        assert doc["schemaVersion"] == 1 and doc["ageSeconds"] >= 900
+
+    def test_load_writes_only_its_history(self, seeded, capsys):
+        from claude_swap import cli, load
+
+        home, seeder = seeded
+
+        def files() -> dict[str, tuple]:
+            return {k: v for k, v in self._tree(home).items() if v[0] == "file"}
+
+        before = files()
+        cli._load_command(["--json", "--store-only"])
+        after = files()
+        path = seeder.backup_dir / "cache" / load.HISTORY_NAME
+        assert after.pop(str(path.relative_to(home)))
+        assert after == before
+        (line,) = load.read_history(path)
+        assert line["5h"] == {"1": 42.0, "2": 42.0}
+
+    def test_load_without_flag_still_collects(self, seeded, monkeypatch, capsys):
+        from claude_swap import cli
+
+        fetched: list[str] = []
+
+        def fake_fetches(self, infos, pre, *_relogged):
+            fetched.extend(str(i[0]) for i in infos)
+            return {}
+
+        monkeypatch.setattr(ClaudeAccountSwitcher, "_run_usage_fetches", fake_fetches)
+        cli._load_command(["--json"])
+        assert fetched
+
     def test_without_flag_the_pass_still_collects(self, seeded, monkeypatch):
         """No flag, no change: the same seed goes through the fetch path,
         heals the strike and carries none of the store-only fields."""

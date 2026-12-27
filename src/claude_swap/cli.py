@@ -575,12 +575,17 @@ def _tokens_command(argv: list[str]) -> None:
 
 
 def _load_command(argv: list[str]) -> None:
-    """Handle `cswap load [--json]`: the fleet's quota load, normalised to 1.
+    """Handle `cswap load [--json] [--store-only]`: the fleet's quota load, normalised to 1.
 
     Reads the accounts as `cswap list --json` does, adds one line to the
     reading history and computes the load from both (see load.py). Below 1
     the measured burn leaves quota unused before the resets, above 1 it runs
     into the switch lines first.
+
+    ``--store-only`` reads the accounts as `cswap list --store-only` does: no
+    network and no token refresh, so a caller with a timeout can kill it at
+    any point without losing a rotated refresh token. The reading history is
+    the only file it writes.
     """
     import time
 
@@ -592,11 +597,23 @@ def _load_command(argv: list[str]) -> None:
         description="Quota load of the enabled accounts: the burn until each reset over the headroom to the switch lines.",
     )
     parser.add_argument("--json", action="store_true", help="machine-readable output")
+    parser.add_argument(
+        "--store-only",
+        action="store_true",
+        help=(
+            "Use only what is already stored: no network, no token refresh, "
+            "no file written but the reading history"
+        ),
+    )
     args = parser.parse_args(argv)
 
     try:
-        switcher = ClaudeAccountSwitcher()
-        payload = switcher.list_accounts(json_output=True) or {}
+        if args.store_only:
+            switcher = ClaudeAccountSwitcher(read_only=True)
+            payload = switcher.list_accounts(json_output=True, store_only=True) or {}
+        else:
+            switcher = ClaudeAccountSwitcher()
+            payload = switcher.list_accounts(json_output=True) or {}
     except ClaudeSwitchError as e:
         if args.json:
             print(json.dumps(error_envelope(e), indent=2))

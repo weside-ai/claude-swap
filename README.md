@@ -244,6 +244,7 @@ cswap move 2 1                  # Assign an account to a slot (relocates to an e
 cswap swap 2 3                  # Exchange two accounts' slot numbers
 cswap tokens [--hours N]        # Tokens sent/received per account and prompt, from this computer's Claude Code logs
 cswap load [--json]             # Quota load of the enabled accounts, normalised to 1 (above 1: the burn hits the switch lines before the resets)
+cswap load --store-only         # The same from stored readings only: no network, no token refresh
 cswap unclaimed                 # List stashed credential entries (slot + why they were stashed)
 cswap unclaimed --purge ID      # Drop one (deletes its bytes; recover with `cswap login`)
 cswap tui                       # Interactive dashboard (also: bare `cswap`)
