@@ -338,6 +338,12 @@ def sync_linked_profile(switcher, account_num: str, email: str, org_uuid: str) -
                 )
                 return DIVERGED
             p_raw = read_session_credentials(session_dir)
+            if p_raw and switcher._login_is_anothers(account_num, email, p_raw):
+                _raise_alert(
+                    switcher, account_num, email,
+                    "the profile holds another account's login",
+                )
+                return DIVERGED
             b_raw, b_unreadable = switcher._read_account_credentials_ex(account_num, email)
             if b_unreadable:
                 return DEFERRED
@@ -514,12 +520,21 @@ def _write_both(
     without the credential locks held here (see ``_fetch_active_usage``), so
     one can land while the request is out. A Claude store that no longer holds
     the login read before it, or cannot be read, is then left alone, as long
-    as the backup took ``data``."""
+    as the backup took ``data``.
+
+    A profile that missed ``data`` while the backup took it is marked stale,
+    so that no session starts on its spent login should the running one end
+    before the next pass. Not one that holds a new sign-in."""
     from claude_swap import oauth, pin
-    from claude_swap.session import clear_session_stale, read_session_credentials
+    from claude_swap.session import (
+        clear_session_stale,
+        mark_session_stale,
+        read_session_credentials,
+    )
 
     saved = [] if saved is None else saved
     failed: list[str] = []
+    signed_in: list[str] = []
     # The pure store write: _post_backup_write would mark the very profile
     # just synced stale.
     steps = (
@@ -546,6 +561,8 @@ def _write_both(
                     "Linked Account-%s: the %s login changed or could not be "
                     "read during the refresh; it was left alone", account_num, name,
                 )
+                if now:
+                    signed_in.append(name)
                 continue
         new = with_oauth(old, data)
         if name == "backup":
@@ -563,6 +580,16 @@ def _write_both(
         # holds the backup's generation now; a mark left on would hide the
         # profile's next refresh from every adoption.
         clear_session_stale(session_dir)
+    elif (
+        "backup" in saved
+        and "profile" not in signed_in
+        and generation_id(_oauth(p_raw)) != generation_id(data)
+    ):
+        if not mark_session_stale(session_dir):
+            switcher._logger.error(
+                "Linked Account-%s: the session profile could not be marked "
+                "stale; it may be reused on a spent login", account_num,
+            )
     if failed:
         _raise_alert(
             switcher, account_num, email,

@@ -3245,6 +3245,9 @@ class ClaudeAccountSwitcher:
                         # the backup it is presumed stale against.
                         and not is_session_stale(sdir)
                         and not session_identity_drifted(sdir, email, org_uuid)
+                        and not self._login_is_anothers(
+                            account_num, email, profile
+                        )
                     ):
                         prof_oauth = oauth.extract_oauth_data(profile)
                         cur_exp = (input_oauth or {}).get("expiresAt") or 0
@@ -4018,6 +4021,45 @@ class ClaudeAccountSwitcher:
         rt = data.get("refreshToken")
         return isinstance(at, str) and bool(at) and isinstance(rt, str) and bool(rt)
 
+    def _login_is_anothers(
+        self, account_num: str, email: str, credentials: str
+    ) -> bool:
+        """Whether a session profile's login is shown to be another account's
+        than this slot's: by the account ids it carries, or by a probe in this
+        process.
+
+        A sign-in inside a session may write the login before the config, so
+        for a moment the config still names the slot. Claude Code puts the ids
+        into every login it signs in (``oauth.login_account_ids``), so they
+        tell then; a login without them, or with ids that settle nothing, is
+        left to the config."""
+        ids = pin.login_ids(self, credentials)
+        if ids:
+            data = self._get_sequence_data() or {}
+            accounts = data.get("accounts", {})
+            owner = self._slot_for_login_ids(data, *ids)
+            # A slot that records no organisation fits any of its person's
+            # accounts, so it does not outrank a slot that records no uuid.
+            if (
+                owner not in (None, str(account_num))
+                and ids[1]
+                and accounts[owner].get("organizationUuid") == ids[1]
+            ) or self._login_ids_fit_slot(
+                accounts.get(str(account_num), {}), *ids
+            ) is False:
+                key = (account_num, email, "profile")
+                if key not in self._provenance_warned:
+                    self._provenance_warned.add(key)
+                    self._logger.warning(
+                        "The login in Account-%s's session profile carries "
+                        "another account's ids; it is not taken into the slot.",
+                        account_num,
+                    )
+                return True
+        return self._confirmed_foreign(
+            account_num, email, oauth.credential_fingerprint(credentials) or ""
+        )
+
     def _session_profile_ahead(
         self, account_num: str, email: str, org_uuid: str
     ) -> str | None:
@@ -4036,7 +4078,8 @@ class ClaudeAccountSwitcher:
         Four shapes answer None outright: an API-key slot, which has no
         login family to follow; a profile that an in-session /login
         re-pointed at another account (a different family, not a newer
-        generation of this one); a profile flagged stale (the backup
+        generation of this one), by its config or by the login itself
+        (``_login_is_anothers``); a profile flagged stale (the backup
         moved under it while it was live, and cswap has already decided it
         re-bootstraps); and anything unreadable, because a read error is not
         evidence of drift. An unreadable identity file is the one exception:
@@ -4062,6 +4105,7 @@ class ClaudeAccountSwitcher:
             not profile
             or not self._has_oauth_token_pair(profile)
             or session_identity_drifted(session_dir, email, org_uuid)
+            or self._login_is_anothers(account_num, email, profile)
         ):
             return None
         backup, unreadable = self._read_account_credentials_ex(account_num, email)

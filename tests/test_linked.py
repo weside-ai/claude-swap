@@ -636,6 +636,8 @@ class TestSyncLinked:
     def test_a_sign_in_during_the_refresh_is_left_alone(
         self, switcher, temp_home, linked_pair, monkeypatch, where
     ):
+        from claude_swap.session import is_session_stale
+
         raw = creds("a", now_ms() + 60 * 1000)
         profile = linked_pair(raw, raw)
         stores = {"global": global_creds_path(temp_home),
@@ -650,9 +652,148 @@ class TestSyncLinked:
         monkeypatch.setattr(oauth, "try_refresh_oauth_credentials", refresh)
         assert self.sync(switcher) == linked.FRESHENED
         other = stores["profile" if where == "global" else "global"]
+        assert not is_session_stale(profile)
         assert gen(stores[where].read_text()) == gen(signed_in)
         assert gen(other.read_text()) == gen(fresh)
         assert gen(switcher.read_account_credentials(NUM, EMAIL)) == gen(fresh)
+
+    @pytest.mark.parametrize("fault", ["unreadable", "unwritable"])
+    def test_a_profile_that_missed_the_refreshed_login_is_marked_stale(
+        self, switcher, temp_home, linked_pair, monkeypatch, fault
+    ):
+        """Its session may end before the next pass; the next one must not
+        start on the spent login."""
+        from claude_swap import session
+        from claude_swap.session import is_session_stale
+
+        raw = creds("a", now_ms() + 60 * 1000)
+        profile = linked_pair(raw, raw)
+        fresh = creds("b", now_ms() + 8 * HOUR_MS)
+
+        def boom(*args):
+            raise OSError("read-only")
+
+        with monkeypatch.context() as m:
+            def refresh(c, **kwargs):
+                if fault == "unreadable":
+                    m.setattr(session, "read_session_credentials", lambda d: None)
+                else:
+                    m.setattr(linked, "_write_profile", boom)
+                return oauth.RefreshOutcome(fresh, None)
+
+            m.setattr(oauth, "try_refresh_oauth_credentials", refresh)
+            assert self.sync(switcher) == linked.FRESHENED
+        assert gen((profile / ".credentials.json").read_text()) == gen(raw)
+        assert is_session_stale(profile)
+
+        assert self.sync(switcher) == linked.TO_PROFILE
+        assert gen((profile / ".credentials.json").read_text()) == gen(fresh)
+        assert not is_session_stale(profile)
+
+    @pytest.mark.parametrize("theirs", [True, False])
+    def test_a_sign_in_to_another_account_is_not_copied_out_of_the_profile(
+        self, switcher, temp_home, linked_pair, theirs
+    ):
+        """`/login` in the session wrote the login, the profile's config still
+        names this account. The same login with this account's ids is taken."""
+        old = creds("a", now_ms() + HOUR_MS)
+        new = json.loads(creds("x", now_ms() + 8 * HOUR_MS))
+        new["claudeAiOauth"].update(
+            accountUuid="u-o" if theirs else "u-m",
+            organizationUuid="org-o" if theirs else ORG,
+        )
+        profile = linked_pair(old, json.dumps(new))
+        now_in = gen(json.dumps(new))
+        assert self.sync(switcher) == (linked.DIVERGED if theirs else linked.TO_GLOBAL)
+        kept = gen(old) if theirs else now_in
+        assert gen(global_creds_path(temp_home).read_text()) == kept
+        assert gen(switcher.read_account_credentials(NUM, EMAIL)) == kept
+        assert gen((profile / ".credentials.json").read_text()) == now_in
+
+    @pytest.mark.parametrize("theirs", [True, False])
+    def test_a_switch_does_not_adopt_another_accounts_login(
+        self, switcher, temp_home, linked_pair, theirs
+    ):
+        old = creds("a", now_ms() + HOUR_MS)
+        new = json.loads(creds("x", now_ms() + 8 * HOUR_MS))
+        new["claudeAiOauth"].update(accountUuid="u-o" if theirs else "u-m")
+        linked_pair(old, json.dumps(new))
+        assert linked.adopt_linked_profile(switcher, NUM, EMAIL, ORG) is not theirs
+        assert gen(switcher.read_account_credentials(NUM, EMAIL)) == (
+            gen(old) if theirs else gen(json.dumps(new))
+        )
+
+    def test_a_profile_that_holds_the_login_is_not_marked_when_its_write_fails(
+        self, switcher, temp_home, linked_pair, monkeypatch
+    ):
+        from claude_swap.session import is_session_stale
+
+        ahead = json.dumps(json.loads(creds("b", now_ms() + 8 * HOUR_MS)), indent=1)
+        profile = linked_pair(creds("a", now_ms() + HOUR_MS), ahead)
+
+        def boom(*args):
+            raise OSError("read-only")
+
+        monkeypatch.setattr(linked, "_write_profile", boom)
+        assert self.sync(switcher) == linked.TO_GLOBAL
+        assert gen(switcher.read_account_credentials(NUM, EMAIL)) == gen(ahead)
+        assert not is_session_stale(profile)
+
+    def test_a_sign_in_to_the_same_persons_other_slot_is_not_copied(
+        self, switcher, temp_home, linked_pair
+    ):
+        """This slot records no organisation, so the login's ids fit it too;
+        they name the other slot."""
+        data = switcher._get_sequence_data()
+        data["accounts"][NUM]["organizationUuid"] = ""
+        data["accounts"][OTHER_NUM]["uuid"] = "u-m"
+        switcher._write_json(switcher.sequence_file, data)
+        old = creds("a", now_ms() + HOUR_MS)
+        new = json.loads(creds("x", now_ms() + 8 * HOUR_MS))
+        new["claudeAiOauth"].update(accountUuid="u-m", organizationUuid="org-o")
+        linked_pair(old, json.dumps(new))
+        assert self.sync(switcher) == linked.DIVERGED
+        assert gen(switcher.read_account_credentials(NUM, EMAIL)) == gen(old)
+
+    def test_a_slot_without_a_uuid_keeps_its_own_login(
+        self, switcher, temp_home, linked_pair
+    ):
+        """The other slot is the same person's and records no organisation,
+        so its uuid alone fits; this slot's config still says it is its own."""
+        data = switcher._get_sequence_data()
+        data["accounts"][NUM]["uuid"] = ""
+        data["accounts"][OTHER_NUM].update(uuid="u-m", organizationUuid="")
+        switcher._write_json(switcher.sequence_file, data)
+        new = json.loads(creds("x", now_ms() + 8 * HOUR_MS))
+        new["claudeAiOauth"].update(accountUuid="u-m", organizationUuid=ORG)
+        linked_pair(creds("a", now_ms() + HOUR_MS), json.dumps(new))
+        assert linked.adopt_linked_profile(switcher, NUM, EMAIL, ORG) is True
+        assert gen(switcher.read_account_credentials(NUM, EMAIL)) == gen(json.dumps(new))
+
+    @pytest.mark.parametrize("theirs", [True, False])
+    def test_the_consume_gate_does_not_take_another_accounts_login(
+        self, switcher, monkeypatch, theirs
+    ):
+        """The session ended with it; the gate refreshes the slot's own."""
+        old = creds("a", now_ms() - HOUR_MS)
+        new = json.loads(creds("x", now_ms() + 8 * HOUR_MS))
+        new["claudeAiOauth"].update(accountUuid="u-o" if theirs else "u-m")
+        switcher._write_account_credentials(NUM, EMAIL, old)
+        profile = session_dir_for(switcher.backup_dir, NUM, EMAIL)
+        profile.mkdir(parents=True)
+        (profile / ".credentials.json").write_text(json.dumps(new))
+        (profile / ".claude.json").write_text(config_for(EMAIL, ORG))
+        fresh = creds("b", now_ms() + 8 * HOUR_MS)
+        posted = []
+        monkeypatch.setattr(
+            oauth, "try_refresh_oauth_credentials",
+            lambda c, **kwargs: posted.append(gen(c)) or oauth.RefreshOutcome(fresh, None),
+        )
+        assert switcher.consume_backup_grant(NUM, EMAIL, old).error is None
+        assert posted == ([gen(old)] if theirs else [])
+        assert gen(switcher.read_account_credentials(NUM, EMAIL)) == (
+            gen(fresh) if theirs else gen(json.dumps(new))
+        )
 
     def test_a_synced_profile_is_no_longer_marked_stale(
         self, switcher, temp_home, linked_pair
