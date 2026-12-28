@@ -476,7 +476,8 @@ def _save_refreshed(
     saved: list[str] = []
     try:
         _write_both(
-            switcher, account_num, email, session_dir, g_raw, p_raw, b_raw, data, saved
+            switcher, account_num, email, session_dir, g_raw, p_raw, b_raw, data,
+            saved, reread=True,
         )
     finally:
         if not saved:
@@ -500,14 +501,22 @@ def _save_refreshed(
 
 
 def _write_both(
-    switcher, account_num, email, session_dir, g_raw, p_raw, b_raw, data, saved=None
+    switcher, account_num, email, session_dir, g_raw, p_raw, b_raw, data,
+    saved=None, reread=False,
 ) -> None:
     """Backup first (cswap's own store, the witness the next pass reads),
     then the two Claude stores. Every write is attempted; any failure is
     alerted, and the next pass converges from whichever copy holds the
     latest generation. The names of the stores that hold ``data`` go into
-    ``saved``."""
-    from claude_swap import pin
+    ``saved``.
+
+    ``reread`` is for a save after a request: Claude Code saves a sign-in
+    without the credential locks held here (see ``_fetch_active_usage``), so
+    one can land while the request is out. A Claude store that no longer holds
+    the login read before it, or cannot be read, is then left alone, as long
+    as the backup took ``data``."""
+    from claude_swap import oauth, pin
+    from claude_swap.session import clear_session_stale, read_session_credentials
 
     saved = [] if saved is None else saved
     failed: list[str] = []
@@ -518,7 +527,26 @@ def _write_both(
         ("global", g_raw, switcher._write_credentials),
         ("profile", p_raw, lambda raw: _write_profile(session_dir, raw)),
     )
+    readers = {
+        "global": switcher._read_credentials,
+        "profile": lambda: read_session_credentials(session_dir),
+    }
     for name, old, write in steps:
+        if reread and name in readers:
+            try:
+                now = readers[name]()
+            except Exception:  # noqa: BLE001 - unreadable, as None
+                now = None
+            if now is not None and (
+                oauth.credential_fingerprint(now) == oauth.credential_fingerprint(old)
+            ):
+                old = now  # with what else was saved in it meanwhile
+            elif now or "backup" in saved:
+                switcher._logger.warning(
+                    "Linked Account-%s: the %s login changed or could not be "
+                    "read during the refresh; it was left alone", account_num, name,
+                )
+                continue
         new = with_oauth(old, data)
         if name == "backup":
             new = pin.without_ids(switcher, new)
@@ -530,6 +558,11 @@ def _write_both(
             saved.append(name)
         except Exception as exc:  # noqa: BLE001 - each store on its own
             failed.append(f"{name}: {type(exc).__name__}")
+    if "backup" in saved and "profile" in saved:
+        # A backup write from elsewhere may have marked the profile stale. It
+        # holds the backup's generation now; a mark left on would hide the
+        # profile's next refresh from every adoption.
+        clear_session_stale(session_dir)
     if failed:
         _raise_alert(
             switcher, account_num, email,

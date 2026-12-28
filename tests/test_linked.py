@@ -632,6 +632,44 @@ class TestSyncLinked:
         assert self.sync(switcher) == linked.TO_PROFILE
         assert gen((profile / ".credentials.json").read_text()) == gen(json.dumps(new))
 
+    @pytest.mark.parametrize("where", ["global", "profile"])
+    def test_a_sign_in_during_the_refresh_is_left_alone(
+        self, switcher, temp_home, linked_pair, monkeypatch, where
+    ):
+        raw = creds("a", now_ms() + 60 * 1000)
+        profile = linked_pair(raw, raw)
+        stores = {"global": global_creds_path(temp_home),
+                  "profile": profile / ".credentials.json"}
+        fresh = creds("b", now_ms() + 8 * HOUR_MS)
+        signed_in = creds("c", now_ms() + 9 * HOUR_MS)
+
+        def refresh(c, **kwargs):
+            stores[where].write_text(signed_in)
+            return oauth.RefreshOutcome(fresh, None)
+
+        monkeypatch.setattr(oauth, "try_refresh_oauth_credentials", refresh)
+        assert self.sync(switcher) == linked.FRESHENED
+        other = stores["profile" if where == "global" else "global"]
+        assert gen(stores[where].read_text()) == gen(signed_in)
+        assert gen(other.read_text()) == gen(fresh)
+        assert gen(switcher.read_account_credentials(NUM, EMAIL)) == gen(fresh)
+
+    def test_a_synced_profile_is_no_longer_marked_stale(
+        self, switcher, temp_home, linked_pair
+    ):
+        """Else the profile's own next refresh is never adopted, and a switch
+        activates the login that refresh spent."""
+        from claude_swap.session import is_session_stale, mark_session_stale
+
+        profile = linked_pair(creds("b", now_ms() + 8 * HOUR_MS),
+                              creds("a", now_ms() + HOUR_MS))
+        mark_session_stale(profile)
+        assert self.sync(switcher) == linked.TO_PROFILE
+        assert not is_session_stale(profile)
+        rotated = creds("c", now_ms() + 9 * HOUR_MS)
+        (profile / ".credentials.json").write_text(rotated)
+        assert switcher._session_profile_ahead(NUM, EMAIL, ORG) == rotated
+
 
 @pytest.mark.parametrize("flag,status", [(True, "ok"), (False, "skip-live-session")])
 def test_the_engine_passes_a_linked_session_and_no_other(
