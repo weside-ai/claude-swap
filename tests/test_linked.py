@@ -415,7 +415,7 @@ class TestSyncLinked:
         raw = creds("a", now_ms() + 3 * HOUR_MS)
         linked_pair(raw, raw)
         monkeypatch.setattr(oauth, "try_refresh_oauth_credentials",
-                            lambda c: pytest.fail("no refresh while fresh"))
+                            lambda c, **kwargs: pytest.fail("no refresh while fresh"))
         assert self.sync(switcher) == linked.IN_SYNC
 
     def test_freshens_once_under_both_lock_pairs(self, switcher, temp_home, linked_pair, monkeypatch):
@@ -424,7 +424,7 @@ class TestSyncLinked:
         fresh = creds("b", now_ms() + 8 * HOUR_MS)
         posts = []
 
-        def fake_refresh(c):
+        def fake_refresh(c, **kwargs):
             posts.append(c)
             for d in (oauth_refresh_lock_dir(), credentials_lock_dir(),
                       oauth_refresh_lock_dir(profile), credentials_lock_dir(profile)):
@@ -507,7 +507,7 @@ class TestSyncLinked:
         raw = creds("a", now_ms() + 60 * 1000)
         linked_pair(raw, raw)
         monkeypatch.setattr(oauth, "try_refresh_oauth_credentials",
-                            lambda c: oauth.RefreshOutcome(None, "transient"))
+                            lambda c, **kwargs: oauth.RefreshOutcome(None, "transient"))
         assert self.sync(switcher) == linked.DEFERRED
         assert global_creds_path(temp_home).read_text() == raw
 
@@ -515,7 +515,7 @@ class TestSyncLinked:
         raw = creds("a", now_ms() + 60 * 1000)
         linked_pair(raw, raw)
         monkeypatch.setattr(oauth, "try_refresh_oauth_credentials",
-                            lambda c: oauth.RefreshOutcome(None, "invalid_grant"))
+                            lambda c, **kwargs: oauth.RefreshOutcome(None, "invalid_grant"))
         assert self.sync(switcher) == linked.DIVERGED
 
     def test_unparseable_store_defers_and_keeps_fields(self, switcher, temp_home, linked_pair):
@@ -548,7 +548,7 @@ class TestSyncLinked:
         fresh = creds("b", now_ms() + 8 * HOUR_MS)
         posts = []
 
-        def fake_refresh(c):
+        def fake_refresh(c, **kwargs):
             posts.append(c)
             return oauth.RefreshOutcome(fresh, None)
 
@@ -569,3 +569,126 @@ class TestSyncLinked:
         assert len(posts) == 1  # the consumed generation is never POSTed again
         assert gen(global_creds_path(temp_home).read_text()) == gen(fresh)
         assert gen((profile / ".credentials.json").read_text()) == gen(fresh)
+
+    def _refresh_with_no_store_to_take_it(self, switcher, monkeypatch, error=OSError):
+        """One pass whose refresh succeeds and whose three writes all fail."""
+        fresh = creds("b", now_ms() + 8 * HOUR_MS)
+        monkeypatch.setattr(oauth, "try_refresh_oauth_credentials",
+                            lambda c, **kwargs: oauth.RefreshOutcome(fresh, None))
+
+        def boom(*args):
+            raise error("disk full")
+
+        with monkeypatch.context() as m:
+            m.setattr(switcher, "_write_credentials", boom)
+            m.setattr(switcher._store, "_write_account_credentials", boom)
+            m.setattr(linked, "_write_profile", boom)
+            if error is OSError:
+                assert self.sync(switcher) == linked.FRESHENED
+            else:
+                with pytest.raises(error):
+                    self.sync(switcher)
+        monkeypatch.setattr(oauth, "try_refresh_oauth_credentials",
+                            lambda c, **kwargs: pytest.fail("spent login refreshed again"))
+        return fresh
+
+    @pytest.mark.parametrize("error", [OSError, KeyboardInterrupt])
+    def test_a_refreshed_login_no_store_took_is_set_aside_and_adopted(
+        self, switcher, temp_home, linked_pair, monkeypatch, error
+    ):
+        from claude_swap.session import is_session_stale
+
+        raw = creds("a", now_ms() + 60 * 1000)
+        profile = linked_pair(raw, raw)
+        fresh = self._refresh_with_no_store_to_take_it(switcher, monkeypatch, error)
+        assert gen(global_creds_path(temp_home).read_text()) == gen(raw)
+
+        assert self.sync(switcher) == linked.FROM_BACKUP
+        assert gen(global_creds_path(temp_home).read_text()) == gen(fresh)
+        assert gen((profile / ".credentials.json").read_text()) == gen(fresh)
+        assert gen(switcher.read_account_credentials(NUM, EMAIL)) == gen(fresh)
+        assert not is_session_stale(profile)
+        assert self.sync(switcher) == linked.IN_SYNC
+
+    def test_a_set_aside_login_that_cannot_be_read_stops_the_refresh(
+        self, switcher, temp_home, linked_pair, monkeypatch
+    ):
+        raw = creds("a", now_ms() + 60 * 1000)
+        linked_pair(raw, raw)
+        self._refresh_with_no_store_to_take_it(switcher, monkeypatch)
+        monkeypatch.setattr(switcher._store, "_read_unclaimed_credential",
+                            lambda entry_id: ("", True))
+        assert self.sync(switcher) == linked.DEFERRED
+
+    def test_the_logins_own_account_ids_outrank_the_configs_label(
+        self, switcher, temp_home, linked_pair
+    ):
+        """Another host can relabel the shared config while the login stays."""
+        new = json.loads(creds("b", now_ms() + 8 * HOUR_MS))
+        new["claudeAiOauth"].update(accountUuid="u-m", organizationUuid=ORG)
+        old = creds("a", now_ms() + HOUR_MS)
+        profile = linked_pair(json.dumps(new), old)
+        make_global(temp_home, OTHER_EMAIL, "org-o", json.dumps(new))
+        assert self.sync(switcher) == linked.TO_PROFILE
+        assert gen((profile / ".credentials.json").read_text()) == gen(json.dumps(new))
+
+    @pytest.mark.parametrize("where", ["global", "profile"])
+    def test_a_sign_in_during_the_refresh_is_left_alone(
+        self, switcher, temp_home, linked_pair, monkeypatch, where
+    ):
+        raw = creds("a", now_ms() + 60 * 1000)
+        profile = linked_pair(raw, raw)
+        stores = {"global": global_creds_path(temp_home),
+                  "profile": profile / ".credentials.json"}
+        fresh = creds("b", now_ms() + 8 * HOUR_MS)
+        signed_in = creds("c", now_ms() + 9 * HOUR_MS)
+
+        def refresh(c, **kwargs):
+            stores[where].write_text(signed_in)
+            return oauth.RefreshOutcome(fresh, None)
+
+        monkeypatch.setattr(oauth, "try_refresh_oauth_credentials", refresh)
+        assert self.sync(switcher) == linked.FRESHENED
+        other = stores["profile" if where == "global" else "global"]
+        assert gen(stores[where].read_text()) == gen(signed_in)
+        assert gen(other.read_text()) == gen(fresh)
+        assert gen(switcher.read_account_credentials(NUM, EMAIL)) == gen(fresh)
+
+    def test_a_synced_profile_is_no_longer_marked_stale(
+        self, switcher, temp_home, linked_pair
+    ):
+        """Else the profile's own next refresh is never adopted, and a switch
+        activates the login that refresh spent."""
+        from claude_swap.session import is_session_stale, mark_session_stale
+
+        profile = linked_pair(creds("b", now_ms() + 8 * HOUR_MS),
+                              creds("a", now_ms() + HOUR_MS))
+        mark_session_stale(profile)
+        assert self.sync(switcher) == linked.TO_PROFILE
+        assert not is_session_stale(profile)
+        rotated = creds("c", now_ms() + 9 * HOUR_MS)
+        (profile / ".credentials.json").write_text(rotated)
+        assert switcher._session_profile_ahead(NUM, EMAIL, ORG) == rotated
+
+
+@pytest.mark.parametrize("flag,status", [(True, "ok"), (False, "skip-live-session")])
+def test_the_engine_passes_a_linked_session_and_no_other(
+    switcher, temp_home, procs, monkeypatch, flag, status
+):
+    """Both looks the engine takes: before the freshen, which must not spend
+    the stored grant, and again right before the switch."""
+    from claude_swap.autoswitch import AutoSwitchEngine
+    from claude_swap.settings import AutoSwitchSettings
+
+    if flag:
+        monkeypatch.setenv(linked.ENV_FLAG, "1")
+    raw = creds("a", now_ms() + 60 * 1000)
+    switcher._write_account_credentials(NUM, EMAIL, raw)
+    make_profile(switcher, temp_home, procs, raw)
+    monkeypatch.setattr(switcher, "consume_backup_grant",
+                        lambda *a: pytest.fail("the stored grant was spent"))
+    engine = AutoSwitchEngine(
+        switcher, AutoSwitchSettings(), lambda event: None, dry_run=True
+    )
+    assert engine._freshen_target(NUM, EMAIL) == status
+    assert engine._session_blocks_switch(NUM, EMAIL) is not flag

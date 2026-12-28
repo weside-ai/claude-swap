@@ -301,7 +301,11 @@ def sync_linked_profile(switcher, account_num: str, email: str, org_uuid: str) -
     """
     from claude_swap import oauth
     from claude_swap.claude_locks import claude_credentials_lock
-    from claude_swap.exceptions import LockError
+    from claude_swap.exceptions import (
+        CredentialReadError,
+        CredentialWriteError,
+        LockError,
+    )
     from claude_swap.locking import FileLock
     from claude_swap.session import read_session_credentials, scan_live_sessions
 
@@ -320,7 +324,12 @@ def sync_linked_profile(switcher, account_num: str, email: str, org_uuid: str) -
             claude_credentials_lock(),
             claude_credentials_lock(config_home=session_dir),
         ):
-            if not switcher._live_identity_matches(email, org_uuid):
+            g_raw = switcher._read_credentials()
+            # The login says whose it is, as it does for the active slot;
+            # the config's label decides only where the login does not tell.
+            if g_raw is None:
+                return DEFERRED
+            if not switcher._live_login_is_slots(g_raw, account_num, email, org_uuid):
                 return NOT_LINKED
             if not _profile_is_account(session_dir, email, org_uuid):
                 _raise_alert(
@@ -328,11 +337,24 @@ def sync_linked_profile(switcher, account_num: str, email: str, org_uuid: str) -
                     "profile identity is unreadable or another account",
                 )
                 return DIVERGED
-            g_raw = switcher._read_credentials()
             p_raw = read_session_credentials(session_dir)
             b_raw, b_unreadable = switcher._read_account_credentials_ex(account_num, email)
-            if g_raw is None or b_unreadable:
+            if b_unreadable:
                 return DEFERRED
+            # A refreshed login that no store took was set aside: it goes back
+            # into the backup, and from there into both stores below.
+            set_aside_unusable = False
+            try:
+                b_raw = (
+                    _adopt_set_aside(switcher, account_num, email, session_dir, b_raw)
+                    or b_raw
+                )
+            except (CredentialReadError, CredentialWriteError) as exc:
+                set_aside_unusable = True
+                switcher._logger.warning(
+                    "Linked Account-%s: a set-aside login could not be used: %s",
+                    account_num, exc,
+                )
             if not (_parses(g_raw) and _parses(p_raw) and _parses(b_raw)):
                 switcher._logger.warning(
                     "Linked Account-%s: a credential store does not parse; "
@@ -366,7 +388,16 @@ def sync_linked_profile(switcher, account_num: str, email: str, org_uuid: str) -
                 if g["expiresAt"] - now_ms > LINKED_FRESHEN_MS:
                     _clear_alert(switcher, account_num)
                     return IN_SYNC
-                outcome = oauth.try_refresh_oauth_credentials(g_raw)
+                if set_aside_unusable:
+                    # This generation may be spent, and its successor waiting.
+                    return DEFERRED
+                outcome = oauth.try_refresh_oauth_credentials(
+                    g_raw,
+                    slot=account_num,
+                    condemned=lambda fp: switcher._confirmed_foreign(
+                        account_num, email, fp
+                    ),
+                )
                 fresh = _oauth(outcome.credentials)
                 if outcome.error or not _usable(fresh):
                     if outcome.error == "transient":
@@ -376,7 +407,9 @@ def sync_linked_profile(switcher, account_num: str, email: str, org_uuid: str) -
                         f"refresh failed ({outcome.error or 'no token pair'})", **ids,
                     )
                     return DIVERGED
-                _write_both(switcher, account_num, email, session_dir, g_raw, p_raw, b_raw, fresh)
+                _save_refreshed(
+                    switcher, account_num, email, session_dir, g_raw, p_raw, b_raw, fresh
+                )
                 switcher._logger.info(
                     "Linked Account-%s freshened: %s -> %s", account_num, g_id,
                     generation_id(fresh),
@@ -412,11 +445,80 @@ def sync_linked_profile(switcher, account_num: str, email: str, org_uuid: str) -
         return DEFERRED
 
 
-def _write_both(switcher, account_num, email, session_dir, g_raw, p_raw, b_raw, data) -> None:
+def _adopt_set_aside(
+    switcher, account_num: str, email: str, session_dir: Path, b_raw: str
+) -> str | None:
+    """The successor ``_save_refreshed`` (or the consume gate) set aside for
+    the backup's generation, now in the backup; None when there is none.
+
+    Raises ``CredentialReadError``/``CredentialWriteError`` when one may exist
+    and cannot be used: the generation in the stores may then be spent, and
+    refreshing it again would get the account refused."""
+    from claude_swap.session import clear_session_stale, is_session_stale
+
+    was_stale = is_session_stale(session_dir)
+    adopted = switcher._adopt_stashed_successor(account_num, email, b_raw)
+    if adopted is not None and not was_stale:
+        # The backup write marks the live profile stale; the caller brings it
+        # to the same generation.
+        clear_session_stale(session_dir)
+    return adopted
+
+
+def _save_refreshed(
+    switcher, account_num, email, session_dir, g_raw, p_raw, b_raw, data
+) -> None:
+    """``_write_both`` for a login just refreshed. The old one is spent, so
+    when no store took the new one, also on an interrupt, it is set aside
+    under the backup's generation, where the next pass finds it."""
+    from claude_swap import oauth
+
+    saved: list[str] = []
+    try:
+        _write_both(
+            switcher, account_num, email, session_dir, g_raw, p_raw, b_raw, data,
+            saved, reread=True,
+        )
+    finally:
+        if not saved:
+            credentials = with_oauth(b_raw or g_raw, data)
+            try:
+                switcher._store._write_unclaimed_credential(
+                    credentials,
+                    {
+                        "reason": "linked-persist-failed",
+                        "configSlot": account_num,
+                        "consumedFp": oauth.credential_fingerprint(b_raw or g_raw),
+                        "fingerprint": oauth.credential_fingerprint(credentials),
+                    },
+                )
+            except Exception:
+                switcher._logger.error(
+                    "Linked Account-%s: the refreshed login could not be saved "
+                    "anywhere; run `cswap login %s` if the account is refused.",
+                    account_num, account_num, exc_info=True,
+                )
+
+
+def _write_both(
+    switcher, account_num, email, session_dir, g_raw, p_raw, b_raw, data,
+    saved=None, reread=False,
+) -> None:
     """Backup first (cswap's own store, the witness the next pass reads),
     then the two Claude stores. Every write is attempted; any failure is
     alerted, and the next pass converges from whichever copy holds the
-    latest generation."""
+    latest generation. The names of the stores that hold ``data`` go into
+    ``saved``.
+
+    ``reread`` is for a save after a request: Claude Code saves a sign-in
+    without the credential locks held here (see ``_fetch_active_usage``), so
+    one can land while the request is out. A Claude store that no longer holds
+    the login read before it, or cannot be read, is then left alone, as long
+    as the backup took ``data``."""
+    from claude_swap import oauth, pin
+    from claude_swap.session import clear_session_stale, read_session_credentials
+
+    saved = [] if saved is None else saved
     failed: list[str] = []
     # The pure store write: _post_backup_write would mark the very profile
     # just synced stale.
@@ -425,14 +527,42 @@ def _write_both(switcher, account_num, email, session_dir, g_raw, p_raw, b_raw, 
         ("global", g_raw, switcher._write_credentials),
         ("profile", p_raw, lambda raw: _write_profile(session_dir, raw)),
     )
+    readers = {
+        "global": switcher._read_credentials,
+        "profile": lambda: read_session_credentials(session_dir),
+    }
     for name, old, write in steps:
+        if reread and name in readers:
+            try:
+                now = readers[name]()
+            except Exception:  # noqa: BLE001 - unreadable, as None
+                now = None
+            if now is not None and (
+                oauth.credential_fingerprint(now) == oauth.credential_fingerprint(old)
+            ):
+                old = now  # with what else was saved in it meanwhile
+            elif now or "backup" in saved:
+                switcher._logger.warning(
+                    "Linked Account-%s: the %s login changed or could not be "
+                    "read during the refresh; it was left alone", account_num, name,
+                )
+                continue
         new = with_oauth(old, data)
+        if name == "backup":
+            new = pin.without_ids(switcher, new)
         if new == old:
+            saved.append(name)
             continue
         try:
             write(new)
+            saved.append(name)
         except Exception as exc:  # noqa: BLE001 - each store on its own
             failed.append(f"{name}: {type(exc).__name__}")
+    if "backup" in saved and "profile" in saved:
+        # A backup write from elsewhere may have marked the profile stale. It
+        # holds the backup's generation now; a mark left on would hide the
+        # profile's next refresh from every adoption.
+        clear_session_stale(session_dir)
     if failed:
         _raise_alert(
             switcher, account_num, email,
@@ -451,6 +581,8 @@ def adopt_linked_profile(switcher, account_num: str, email: str, org_uuid: str) 
     ``_adopt_session_credential``: True adopted, False the profile is not
     ahead (the backup is the generation), None ahead but not adoptable --
     the caller must refuse, since the backup is a consumed generation."""
+    from claude_swap import pin
+
     session_dir = switcher._session_dir(account_num, email)
     profile = switcher._session_profile_ahead(account_num, email, org_uuid)
     if profile is None:
@@ -461,7 +593,9 @@ def adopt_linked_profile(switcher, account_num: str, email: str, org_uuid: str) 
     backup, unreadable = switcher._read_account_credentials_ex(account_num, email)
     if unreadable or not _parses(backup):
         return None
-    switcher._store._write_account_credentials(account_num, email, with_oauth(backup, data))
+    switcher._store._write_account_credentials(
+        account_num, email, pin.without_ids(switcher, with_oauth(backup, data))
+    )
     switcher._logger.info(
         "Linked Account-%s: adopted live profile generation %s into the backup",
         account_num, generation_id(data),
