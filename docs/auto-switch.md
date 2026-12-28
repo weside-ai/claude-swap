@@ -33,7 +33,7 @@ One threshold compared against the busiest window forces the same number on wind
 - No trigger — proactive, at-limit, failover or hard-line — ever lands on an account at or over its own line.
 - With nowhere to go it holds: each tick reports `hard-line-hold` (`--once` exits `3`), and `claude-swap.log` gets one warning. cswap cannot stop sessions that already run on the live login; it switches away the moment any account can take over.
 
-Ranking and the hysteresis margin count room under each account's own line rather than raw headroom. With a weekly line set, the override applies to the 5-hour window only, and the weekly windows are judged on the soft weekly line. Accounts without one keep the global threshold. `cswap threshold` alone lists the default and every override, `--unset` clears one, and the [TUI](../README.md#interactive-dashboard-tui) shows a `th 85%` badge. In the TUI's auto view, `a` edits and saves one account's threshold. A running engine reads it on its next poll; the view's own engine at once.
+Ranking and the hysteresis margin count room under each account's own line rather than raw headroom. With a weekly line set, the override applies to the 5-hour window only, and the weekly windows are judged on the soft weekly line. Accounts without one keep the global threshold. `cswap threshold` alone lists the default and every override, `--unset` clears one, and the [TUI](../README.md#interactive-dashboard-tui) shows a `th 85%` badge. In the TUI's auto view, `t` edits and saves the global threshold (`autoswitch.threshold`) and `a` one account's. The view's own engine uses either at once; an engine in another process reads an account's threshold on its next poll and the global one when it starts.
 
 ## Account priority tiers
 

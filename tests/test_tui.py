@@ -1798,7 +1798,16 @@ class TestAutoScreen:
             assert app.screen._engine is fake_engine.instances[2]
             assert fake_engine.instances[2].dry_run is True
 
-    async def test_threshold_adjust_is_session_only(self, tmp_path, fake_engine):
+    async def test_a_confirmed_threshold_is_saved_everywhere(
+        self, tmp_path, fake_engine
+    ):
+        """`t`, arrows, enter: the value is in the settings file, the engine
+        has it at once, and it is still there after leaving the view, on
+        reopening it and in a new cswap."""
+        from textual.widgets import Static
+
+        from claude_swap.settings import load_settings
+
         fake = FakeSwitcher(
             [make_account(1, active=True), make_account(2)], tmp_path
         )
@@ -1812,33 +1821,146 @@ class TestAutoScreen:
             assert screen._settings.threshold == 90.0
             await pilot.press("t", "right", "right", "right")
             await pilot.pause()
-            assert screen._settings.threshold == 93.0
-            assert app.threshold_pct == 93.0
             engine = fake_engine.instances[0]
-            assert engine.applied_thresholds == [91.0, 92.0, 93.0]
-            from textual.widgets import Static
-
-            summary = screen.query_one("#auto-summary", Static)
-            assert "threshold 93% (session)" in summary.render().plain
+            assert app.threshold_pct == 93.0  # the tick previews it
+            assert engine.applied_thresholds == []  # the engine waits for enter
+            assert not (tmp_path / "settings.json").exists()
             await pilot.press("enter")
             await pilot.pause()
-            assert engine.wakes == 1  # one forced tick on leaving the mode
-            # the override lives in memory only — nothing was persisted
-            assert not (tmp_path / "settings.json").exists()
-            # a dry↔live restart rebuilds the engine from the adjusted copy
+            assert load_settings(tmp_path).threshold == 93.0
+            assert engine.applied_thresholds == [93.0]
+            assert engine.wakes == 1  # one forced tick on the new value
             await pilot.press("l")
             await pilot.pause()
             await pilot.press("y")
             await settle(pilot)
             live = fake_engine.instances[1]
             assert live.settings.threshold == 93.0
+
             await pilot.press("escape")
             await settle(pilot)
-            # leaving the screen reverts the tick, and the live engine that
-            # keeps running goes back to the file value
+            assert app.threshold_pct == 93.0
+            assert app.background_engine is live
+            assert live.settings.threshold == 93.0
+
+            await pilot.press("g")
+            await settle(pilot)
+            summary = app.screen.query_one("#auto-summary", Static)
+            assert "threshold 93%" in summary.render().plain
+            assert app.threshold_pct == 93.0
+
+            # `t` confirms as well, on the engine taken back from the background
+            await pilot.press("t", "left", "t")
+            await pilot.pause()
+            assert load_settings(tmp_path).threshold == 92.0
+            assert live.settings.threshold == 92.0
+
+        assert make_app(fake).threshold_pct == 92.0
+
+    async def test_the_saved_threshold_is_what_cswap_threshold_reports(
+        self, temp_home, fake_engine, capsys
+    ):
+        from unittest.mock import patch
+
+        from claude_swap import cli
+        from claude_swap.switcher import ClaudeAccountSwitcher
+
+        store = ClaudeAccountSwitcher()
+        store._setup_directories()
+        account = make_account(1, active=True)
+        store._write_json(store.sequence_file, {
+            "accounts": {"1": {
+                "email": account.email, "accountUuid": "u1",
+                "organizationUuid": "", "organizationName": "",
+                "added": "2026-01-01T00:00:00Z", "threshold": 70.0,
+            }},
+            "sequence": [1], "activeAccountNumber": 1,
+        })
+        app = make_app(FakeSwitcher([account], store.backup_dir))
+        async with app.run_test(size=(100, 40)) as pilot:
+            await self._open(pilot)
+            await pilot.press("t", "left", "left", "enter")
+            await pilot.pause()
+        capsys.readouterr()
+        with patch("sys.argv", ["cswap", "threshold"]):
+            try:
+                cli.main()
+            except SystemExit as exc:
+                assert not exc.code
+        out = capsys.readouterr().out
+        assert "88%" in out
+        assert "70%" in out  # an account's own threshold stays
+
+    async def test_an_unconfirmed_threshold_is_discarded(
+        self, tmp_path, fake_engine
+    ):
+        """Escape, and the keys that leave adjust mode for something else, go
+        back to the saved value without the engine ever seeing the preview."""
+        fake = FakeSwitcher(
+            [make_account(1, active=True), make_account(2)], tmp_path
+        )
+        app = make_app(fake)
+        async with app.run_test(size=(100, 40)) as pilot:
+            await self._open(pilot)
+            screen = app.screen
+            for key in ("escape", "a", "l"):
+                await pilot.press("t", "right", "right", key)
+                await pilot.pause()
+                assert screen._adjusting is False, key
+                assert screen._settings.threshold == 90.0, key
+                assert app.threshold_pct == 90.0, key
+                if key != "escape":
+                    await pilot.press("escape")  # close the dialog
+                    await pilot.pause()
+                assert app.screen is screen, key
+            await pilot.press("t", "right")
+            await pilot.pause()
+            app.pop_screen()  # left without a key
+            await settle(pilot)
             assert app.threshold_pct == 90.0
-            assert live.stopped is False
-            assert live.applied_thresholds[-1] == 90.0
+            engine = fake_engine.instances[0]
+            assert (engine.applied_thresholds, engine.wakes) == ([], 0)
+            assert not (tmp_path / "settings.json").exists()
+
+    async def test_a_threshold_that_cannot_be_saved_is_not_used(
+        self, tmp_path, fake_engine
+    ):
+        fake = FakeSwitcher(
+            [make_account(1, active=True), make_account(2)], tmp_path
+        )
+        app = make_app(fake)
+        async with app.run_test(size=(100, 40)) as pilot:
+            await self._open(pilot)
+            (tmp_path / "settings.json").write_text("{broken")
+            await pilot.press("t", "right", "enter")
+            await pilot.pause()
+            assert app.threshold_pct == 90.0
+            assert app.screen._settings.threshold == 90.0
+            assert fake_engine.instances[0].applied_thresholds == []
+            assert any("Could not save" in n.message for n in app._notifications)
+            assert (tmp_path / "settings.json").read_text() == "{broken"
+
+    async def test_reopening_puts_the_background_engine_on_the_file_value(
+        self, tmp_path, fake_engine
+    ):
+        from claude_swap.settings import set_setting
+
+        set_setting(tmp_path, "ui.autoViewMode", "live")
+        fake = FakeSwitcher(
+            [make_account(1, active=True), make_account(2)], tmp_path
+        )
+        app = make_app(fake)
+        async with app.run_test(size=(100, 40)) as pilot:
+            await self._open(pilot)
+            await pilot.press("escape")
+            await settle(pilot)
+            set_setting(tmp_path, "autoswitch.threshold", "80")
+            await pilot.press("g")
+            await settle(pilot)
+            live = fake_engine.instances[0]
+            assert app.screen._engine is live
+            assert live.settings.threshold == 80.0
+            assert app.threshold_pct == 80.0
 
     async def test_leaving_dry_run_unpins_poll_planning(
         self, tmp_path, fake_engine
@@ -1853,7 +1975,7 @@ class TestAutoScreen:
             await pilot.pause()
             await pilot.press("escape")
             await settle(pilot)
-            assert app.threshold_pct == 90.0
+            assert app.threshold_pct == 91.0
             assert fake._poll_inputs_override is None
 
     async def test_threshold_adjust_escape_exits_mode_not_screen(
@@ -1902,7 +2024,7 @@ class TestAutoScreen:
 
             summary = screen.query_one("#auto-summary", Static)
             # never a lying "100%"
-            assert "threshold 99.9% (session)" in summary.render().plain
+            assert "threshold 99.9%" in summary.render().plain
             screen.action_threshold_step(-60.0)
             await pilot.pause()
             assert screen._settings.threshold == 40.0  # spec's lower bound
@@ -1964,10 +2086,10 @@ class TestAutoScreen:
             assert "threshold 85%" in summary and "weekly 97%" in summary
             assert app.weekly_threshold_pct == 97.0
 
-    async def test_candidates_follow_a_session_threshold_adjust(
+    async def test_candidates_follow_a_threshold_adjust(
         self, tmp_path, fake_engine
     ):
-        """The list ranks by the lines in force: a session adjust must re-rank
+        """The list ranks by the lines in force: an adjust must re-rank
         it and move the 5h rows' line label at once, not at the next snapshot.
         At 85/97 the 7d 93% row (18.5 policy points) outranks the 5h 83% row
         (17); at 88/97 it falls to 15.6 and the order flips."""

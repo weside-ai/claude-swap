@@ -808,7 +808,7 @@ class AutoSwitchEngine:
         self.state_path = state_path or (switcher.backup_dir / STATE_FILENAME)
         self.clock = clock
         self._stop = threading.Event()
-        # Cuts the current inter-tick sleep short (a session threshold change
+        # Cuts the current inter-tick sleep short (a threshold change
         # from the TUI should show a fresh decision now, not next interval).
         self._wake = threading.Event()
         self._unhealthy_ticks = 0
@@ -3201,13 +3201,13 @@ class AutoSwitchEngine:
         self._wake.set()
 
     def apply_threshold(self, threshold: float) -> None:
-        """Session override from the TUI: retarget the trigger and poll
+        """The global threshold changed in the TUI: retarget the trigger and poll
         cadence mid-run. Threshold only — the model axes (and their derived
         state) are fixed at construction. The frozen-settings swap is atomic
         and each tick snapshots ``self.settings`` once, so no locking."""
         self.settings = replace(self.settings, threshold=threshold)
         # Recomputed, not passed through: a per-account override may still be
-        # lower than the new session global, and cadence follows the minimum.
+        # lower than the new global, and cadence follows the minimum.
         self.switcher.set_poll_policy_inputs(
             self._min_effective_threshold(),
             self.settings.weekly_threshold,
