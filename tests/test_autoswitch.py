@@ -3156,7 +3156,7 @@ class TestLoopObeysThePollPlan:
 
 
 class TestSessionThreshold:
-    """apply_threshold(): the TUI's session-only, mid-run override."""
+    """apply_threshold(): the global threshold changed in the TUI mid-run."""
 
     def test_apply_threshold_retargets_trigger_and_poll_pin(self, harness):
         harness.engine.apply_threshold(72.0)

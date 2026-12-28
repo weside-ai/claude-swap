@@ -2370,9 +2370,9 @@ class ClaudeAccountSwitcher:
 
     def clear_poll_policy_inputs(self) -> None:
         """Drop the hosted engine's pin so poll planning falls back to the
-        settings file — called when the engine's screen closes, or a TUI
-        session threshold override would keep steering cadence after the
-        engine it belonged to is gone."""
+        settings file — called when the engine's screen closes, or its
+        values would keep steering cadence after the engine they belonged to
+        is gone."""
         self._poll_inputs_override = None
 
     def _poll_policy_inputs(self) -> tuple[float, float | None, tuple[str, ...]]:

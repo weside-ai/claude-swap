@@ -47,6 +47,7 @@ from claude_swap.lines import binding_window
 from claude_swap.models import AccountSnapshot, AccountsSnapshot
 from claude_swap.settings import (
     SETTING_SPECS,
+    format_setting_value,
     load_settings,
     load_ui_settings,
     parse_model_names,
@@ -90,7 +91,7 @@ class AutoScreen(Screen):
         Binding("a", "account_threshold", "Account threshold"),
         Binding("left", "threshold_step(-1)", "-1%"),
         Binding("right", "threshold_step(1)", "+1%"),
-        Binding("enter", "adjust_done", "Done"),
+        Binding("enter", "adjust_done", "Save"),
         Binding("escape,q", "back", "Back"),
     ]
 
@@ -103,13 +104,12 @@ class AutoScreen(Screen):
         self._mode_override = mode
         self._engine: AutoSwitchEngine | None = None
         self._settings = None
-        # Session-only threshold adjustment (t, then arrows). Never written
-        # to settings.json — same memory-only precedent as the dry-run
-        # toggle. ``_configured_threshold`` is the mount-time file value the
-        # screen reverts to on exit; ``_entry_threshold`` is the value when
-        # adjust mode was entered (wake/log only on a net change).
+        # Global threshold adjustment (t, then arrows). The arrows only
+        # preview: ``_settings`` and the bar ticks move, the engine does not.
+        # Enter or t saves the value and hands it to the engine; anything
+        # else that ends the mode goes back to ``_entry_threshold``, the
+        # value when it was entered.
         self._adjusting = False
-        self._configured_threshold: float | None = None
         self._entry_threshold: float | None = None
 
     def compose(self) -> ComposeResult:
@@ -128,13 +128,8 @@ class AutoScreen(Screen):
         self.app.set_store_only(True)
         self._settings = load_settings(self.app.switcher.backup_dir)
         # The bar tick everywhere reads app.threshold_pct, loaded once at app
-        # startup — sync it to the fresh file value so bars and engine agree,
-        # and remember that value: unmount restores it (only the session
-        # adjustment reverts, not this correction).
-        self._configured_threshold = self._settings.threshold
+        # startup — sync it to the fresh file value so bars and engine agree.
         self.app.threshold_pct = self._settings.threshold
-        # The weekly line is not session-adjustable, so this is only the same
-        # sync-to-the-file correction; nothing to restore on unmount.
         self.app.weekly_threshold_pct = self._settings.weekly_threshold
         self._update_summary()
         self.watch(self.app, "snapshot", self._on_snapshot)
@@ -158,17 +153,16 @@ class AutoScreen(Screen):
         self._start_engine(dry_run=mode != "live", origin=origin)
 
     def on_unmount(self) -> None:
+        if self._adjusting:  # left without confirming: drop the preview
+            self.app.threshold_pct = self._entry_threshold
         engine = self._engine
         if engine is not None and not engine.dry_run and not self.app.exiting:
             self._leave_running(engine)
             return
         if engine is not None:
             engine.stop()
-        # A session threshold must not outlive the engine it steered: unpin
-        # the poll planner and put the bar tick back on the file value.
+        # The engine pinned the poll planner to its settings; unpin it.
         self.app.switcher.clear_poll_policy_inputs()
-        if self._configured_threshold is not None:
-            self.app.threshold_pct = self._configured_threshold
         self.app.set_store_only(False)
 
     def _on_theme_change(self, _theme: str) -> None:
@@ -180,7 +174,7 @@ class AutoScreen(Screen):
 
     def action_back(self) -> None:
         if self._adjusting:
-            self._end_adjust()
+            self._discard_adjust()
             return
         self.app.pop_screen()
 
@@ -193,7 +187,7 @@ class AutoScreen(Screen):
 
     def action_adjust_threshold(self) -> None:
         if self._adjusting:
-            self._end_adjust()
+            self._confirm_adjust()
             return
         self._adjusting = True
         self._entry_threshold = self._settings.threshold
@@ -202,26 +196,25 @@ class AutoScreen(Screen):
 
     def action_adjust_done(self) -> None:
         if self._adjusting:
-            self._end_adjust()
+            self._confirm_adjust()
 
     def action_threshold_step(self, delta: float) -> None:
         if not self._adjusting:
             return
         spec = SETTING_SPECS["autoswitch.threshold"]
         value = min(spec.hi, max(spec.lo, self._settings.threshold + delta))
-        self._set_threshold(value)
+        self._show_threshold(value)
 
-    # -- per-account threshold (saved, unlike the session one) ----------------
+    # -- per-account threshold ------------------------------------------------
 
     def action_account_threshold(self) -> None:
-        if self._adjusting:
-            self._end_adjust()
+        self._discard_adjust()
         snap = self.app.snapshot
         if snap is None or not snap.accounts:
             self.app.notify("No accounts loaded yet", severity="warning")
             return
         self.app.push_screen(
-            AccountThresholdModal(snap.accounts, self._configured_threshold),
+            AccountThresholdModal(snap.accounts, self._settings.threshold),
             self._on_account_threshold,
         )
 
@@ -234,29 +227,51 @@ class AutoScreen(Screen):
         self._adjusting = False
         self._update_summary()
         self.refresh_bindings()
-        if self._settings.threshold == self._entry_threshold:
-            return  # no net change: nothing to announce, no tick to force
+
+    def _discard_adjust(self) -> None:
+        """End adjust mode, if it is on, on the value it started with."""
+        if self._adjusting:
+            self._show_threshold(self._entry_threshold)
+            self._end_adjust()
+
+    def _confirm_adjust(self) -> None:
+        """Save the adjusted value the way ``cswap config`` does and put the
+        engine on it now. A value that cannot be saved is not used either."""
+        value = self._settings.threshold
+        if value == self._entry_threshold:
+            self._end_adjust()
+            return  # no net change: nothing to save or announce
+        try:
+            set_setting(
+                self.app.switcher.backup_dir,
+                "autoswitch.threshold",
+                format_setting_value(value),
+            )
+        except Exception as exc:  # never crash the view over persistence
+            _logger.warning("Could not save the threshold: %s", exc)
+            self.app.notify(f"Could not save the threshold: {exc}", severity="error")
+            self._discard_adjust()
+            return
+        self._end_adjust()
         if self._engine is not None:
+            self._engine.apply_threshold(value)
             self._engine.wake()  # show a decision at the new value now
         self.query_one("#event-log", RichLog).write(
             Text(
-                f"— threshold set to {pct_label(self._settings.threshold)}% "
-                "for this session —",
+                f"— threshold set to {pct_label(value)}% and saved —",
                 style=Palette.from_theme(self.app.current_theme).muted,
             )
         )
 
-    def _set_threshold(self, value: float) -> None:
+    def _show_threshold(self, value: float) -> None:
         if value == self._settings.threshold:
             return
         self._settings = replace(self._settings, threshold=value)
-        if self._engine is not None:
-            self._engine.apply_threshold(value)
         self.app.threshold_pct = value
         self.query_one("#auto-active-panel", AccountsPanel).refresh()
         self._update_summary()
         # The Next best list ranks by the lines in force, so it must follow
-        # the session value now rather than at the next snapshot: under a
+        # the shown value now rather than at the next snapshot: under a
         # weekly line the order and the 5h rows' "(line N%)" both move.
         self._on_snapshot(self.app.snapshot)
 
@@ -268,15 +283,13 @@ class AutoScreen(Screen):
             f"threshold {pct_label(self._settings.threshold)}%",
             style=palette.accent if self._adjusting else "",
         )
-        if self._settings.threshold != self._configured_threshold:
-            text.append(" (session)", style=palette.muted)
         if self._settings.weekly_threshold is not None:
             text.append(
                 f" · weekly {pct_label(self._settings.weekly_threshold)}%"
             )
         text.append(f" · poll every {self._settings.interval_seconds:.0f}s")
         if self._adjusting:
-            text.append("   ← → adjust · enter done", style=palette.muted)
+            text.append("   ← → adjust · enter save · esc cancel", style=palette.muted)
         self.query_one("#auto-summary", Static).update(text)
 
     # -- engine -------------------------------------------------------------
@@ -314,8 +327,12 @@ class AutoScreen(Screen):
         _logger.info("Auto-switch view: engine started %s%s", mode, suffix)
 
     def _adopt_engine(self, engine: AutoSwitchEngine) -> None:
-        """Take back the LIVE engine the view left running."""
+        """Take back the LIVE engine the view left running, on the threshold
+        now in the file (``cswap config`` may have changed it meanwhile)."""
         self._engine = engine
+        if engine.settings.threshold != self._settings.threshold:
+            engine.apply_threshold(self._settings.threshold)
+            engine.wake()
         engine.on_event = self._emit_from_thread
         self._update_badge()
         palette = Palette.from_theme(self.app.current_theme)
@@ -327,13 +344,7 @@ class AutoScreen(Screen):
     def _leave_running(self, engine: AutoSwitchEngine) -> None:
         """Leaving the view: the LIVE engine keeps switching in the background.
 
-        A session threshold ends with the view that set it, so the engine
-        goes back to the file value. The poller stays store-only: the engine
-        is still the fetcher."""
-        if self._configured_threshold is not None:
-            if self._settings.threshold != self._configured_threshold:
-                engine.apply_threshold(self._configured_threshold)
-            self.app.threshold_pct = self._configured_threshold
+        The poller stays store-only: the engine is still the fetcher."""
         engine.on_event = self.app.background_engine_event
         self.app.background_engine = engine
         _logger.info(
@@ -360,6 +371,7 @@ class AutoScreen(Screen):
     def action_toggle_live(self) -> None:
         if self._engine is None:
             return
+        self._discard_adjust()  # the next engine starts on the saved value
         if self._engine.dry_run:
             self.app.push_screen(
                 ConfirmModal(
@@ -418,9 +430,9 @@ class AutoScreen(Screen):
         """Switch targets ranked by headroom against their own switch lines
         (best first) — the engine's own ordering."""
         # Same window set AND the same lines as the engine: autoswitch.model,
-        # each account's own line (its policy threshold, else the session
-        # threshold — `_settings` is what `_set_threshold` replaces), the
-        # weekly line, and the session threshold as the ruler every account is
+        # each account's own line (its policy threshold, else the global
+        # threshold — `_settings` is what `_show_threshold` replaces), the
+        # weekly line, and the global threshold as the ruler every account is
         # scored on, so the displayed ranking can never disagree with the
         # account it picks.
         palette = Palette.from_theme(self.app.current_theme)
