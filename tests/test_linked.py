@@ -755,8 +755,23 @@ class TestSyncLinked:
         assert self.sync(switcher) == linked.DIVERGED
         assert gen(switcher.read_account_credentials(NUM, EMAIL)) == gen(old)
 
+    def test_a_slot_without_a_uuid_keeps_its_own_login(
+        self, switcher, temp_home, linked_pair
+    ):
+        """The other slot is the same person's and records no organisation,
+        so its uuid alone fits; this slot's config still says it is its own."""
+        data = switcher._get_sequence_data()
+        data["accounts"][NUM]["uuid"] = ""
+        data["accounts"][OTHER_NUM].update(uuid="u-m", organizationUuid="")
+        switcher._write_json(switcher.sequence_file, data)
+        new = json.loads(creds("x", now_ms() + 8 * HOUR_MS))
+        new["claudeAiOauth"].update(accountUuid="u-m", organizationUuid=ORG)
+        linked_pair(creds("a", now_ms() + HOUR_MS), json.dumps(new))
+        assert linked.adopt_linked_profile(switcher, NUM, EMAIL, ORG) is True
+        assert gen(switcher.read_account_credentials(NUM, EMAIL)) == gen(json.dumps(new))
+
     @pytest.mark.parametrize("theirs", [True, False])
-    def test_the_consume_gate_leaves_another_accounts_login_in_the_profile(
+    def test_the_consume_gate_does_not_take_another_accounts_login(
         self, switcher, monkeypatch, theirs
     ):
         """The session ended with it; the gate refreshes the slot's own."""

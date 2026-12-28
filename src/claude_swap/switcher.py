@@ -4036,11 +4036,25 @@ class ClaudeAccountSwitcher:
         ids = pin.login_ids(self, credentials)
         if ids:
             data = self._get_sequence_data() or {}
+            accounts = data.get("accounts", {})
             owner = self._slot_for_login_ids(data, *ids)
-            if owner is not None and owner != str(account_num):
-                return True
-            account = data.get("accounts", {}).get(str(account_num), {})
-            if self._login_ids_fit_slot(account, *ids) is False:
+            # A slot that records no organisation fits any of its person's
+            # accounts, so it does not outrank a slot that records no uuid.
+            if (
+                owner not in (None, str(account_num))
+                and ids[1]
+                and accounts[owner].get("organizationUuid") == ids[1]
+            ) or self._login_ids_fit_slot(
+                accounts.get(str(account_num), {}), *ids
+            ) is False:
+                key = (account_num, email, "profile")
+                if key not in self._provenance_warned:
+                    self._provenance_warned.add(key)
+                    self._logger.warning(
+                        "The login in Account-%s's session profile carries "
+                        "another account's ids; it is not taken into the slot.",
+                        account_num,
+                    )
                 return True
         return self._confirmed_foreign(
             account_num, email, oauth.credential_fingerprint(credentials) or ""
