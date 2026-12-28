@@ -3245,6 +3245,9 @@ class ClaudeAccountSwitcher:
                         # the backup it is presumed stale against.
                         and not is_session_stale(sdir)
                         and not session_identity_drifted(sdir, email, org_uuid)
+                        and not self._login_is_anothers(
+                            account_num, email, profile
+                        )
                     ):
                         prof_oauth = oauth.extract_oauth_data(profile)
                         cur_exp = (input_oauth or {}).get("expiresAt") or 0
@@ -4032,10 +4035,11 @@ class ClaudeAccountSwitcher:
         left to the config."""
         ids = pin.login_ids(self, credentials)
         if ids:
-            account = (
-                (self._get_sequence_data() or {}).get("accounts", {})
-                .get(str(account_num), {})
-            )
+            data = self._get_sequence_data() or {}
+            owner = self._slot_for_login_ids(data, *ids)
+            if owner is not None and owner != str(account_num):
+                return True
+            account = data.get("accounts", {}).get(str(account_num), {})
             if self._login_ids_fit_slot(account, *ids) is False:
                 return True
         return self._confirmed_foreign(

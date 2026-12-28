@@ -580,7 +580,11 @@ def _write_both(
         # holds the backup's generation now; a mark left on would hide the
         # profile's next refresh from every adoption.
         clear_session_stale(session_dir)
-    elif "backup" in saved and "profile" not in signed_in:
+    elif (
+        "backup" in saved
+        and "profile" not in signed_in
+        and generation_id(_oauth(p_raw)) != generation_id(data)
+    ):
         if not mark_session_stale(session_dir):
             switcher._logger.error(
                 "Linked Account-%s: the session profile could not be marked "
