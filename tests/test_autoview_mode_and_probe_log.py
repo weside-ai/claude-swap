@@ -168,6 +168,18 @@ class TestAutoViewModePersistence:
             await settle(pilot)
             assert isinstance(app.screen, DashboardScreen)
 
+    @pytest.mark.parametrize("saved,dry", [("live", False), ("dry-run", True)])
+    async def test_bare_auto_view_opens_in_the_saved_mode(
+        self, tmp_path, fake_engine, saved, dry
+    ):
+        from claude_swap.tui.app import CswapApp
+
+        set_setting(tmp_path, "ui.autoViewMode", saved)
+        app = CswapApp(_two_accounts(tmp_path), start="auto", auto_mode="saved")
+        async with app.run_test(size=(100, 40)) as pilot:
+            await settle(pilot)
+            assert fake_engine.instances[0].dry_run is dry
+
     @pytest.mark.parametrize("mode,dry", [("live", False), ("dry-run", True)])
     async def test_explicit_start_mode_overrides_and_is_saved(
         self, tmp_path, fake_engine, mode, dry
@@ -194,7 +206,7 @@ class TestAutoViewCli:
     @pytest.mark.parametrize(
         "argv,mode",
         [
-            (["cswap", "auto-view"], None),
+            (["cswap", "auto-view"], "saved"),
             (["cswap", "auto-view", "live"], "live"),
             (["cswap", "auto-view", "dry-run"], "dry-run"),
         ],
@@ -205,7 +217,7 @@ class TestAutoViewCli:
 
         launched = {}
 
-        def fake_run(switcher, start="dashboard", auto_mode=None):
+        def fake_run(switcher, start="dashboard", mouse=True, auto_mode="live"):
             launched["start"] = start
             launched["auto_mode"] = auto_mode
             return 0

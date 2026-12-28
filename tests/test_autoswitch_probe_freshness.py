@@ -26,6 +26,8 @@ from __future__ import annotations
 
 from unittest.mock import patch
 
+import dataclasses
+
 import pytest
 
 from claude_swap import oauth
@@ -143,6 +145,20 @@ class TestStaleProbeReadingIsNotATarget:
 
 
 class TestFreshProbeReadingStillSwitches:
+    def test_a_held_reading_is_a_target_though_old(self, h):
+        """``cswap import-usage --hold``: nothing here may refetch it, so its
+        age is no sign of a failed refresh."""
+        now = h.clock.now
+        outcome = h.tick_with_entries({
+            "1": _fresh(_usage(95), now),
+            "2": dataclasses.replace(
+                _stale_trusted(_probe(36), now), held_until=now + 600
+            ),
+            "3": _fresh(_usage(97), now),
+        })
+        assert outcome is TickOutcome.SWITCHED
+        assert h.active_number() == 2
+
     def test_fresh_probe_reading_is_a_normal_target(self, h):
         now = h.clock.now
         outcome = h.tick_with_entries({
