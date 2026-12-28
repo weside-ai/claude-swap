@@ -147,12 +147,13 @@ class TestStaleProbeReadingIsNotATarget:
 class TestFreshProbeReadingStillSwitches:
     def test_a_held_reading_is_a_target_though_old(self, h):
         """``cswap import-usage --hold``: nothing here may refetch it, so its
-        age is no sign of a failed refresh."""
+        age is no sign of a failed refresh. Endpoint readings only: an old
+        header probe stays no target, held or not."""
         now = h.clock.now
         outcome = h.tick_with_entries({
             "1": _fresh(_usage(95), now),
             "2": dataclasses.replace(
-                _stale_trusted(_probe(36), now), held_until=now + 600
+                _stale_trusted(_usage(36), now), held_until=now + 600
             ),
             "3": _fresh(_usage(97), now),
         })
